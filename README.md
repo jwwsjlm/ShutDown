@@ -1,52 +1,55 @@
 # ShutDown
 
-轻量级 Windows 定时关机工具，使用 **C++17 + Win32++** 构建，不依赖额外 GUI 框架 DLL 或 OpenSSL DLL。
+轻量级 Windows 定时关机工具，支持指定日期和时间关机，也可以设置倒计时。解压后直接运行 `ShutDown.exe`，无需安装。
 
-## 下载
+**下载便携版**　[Windows x64](https://github.com/jwwsjlm/ShutDown/releases/latest/download/ShutDown-win-x64-Portable.zip) · [Windows x86](https://github.com/jwwsjlm/ShutDown/releases/latest/download/ShutDown-win-x86-Portable.zip) · [查看更新说明](https://github.com/jwwsjlm/ShutDown/releases/latest)
 
-程序内可以手动检查新版本，确认后会打开 GitHub 下载页面。发布包只提供便携版：
+| 浅色模式下的倒计时 | 深色模式下的暂停状态 |
+| :---: | :---: |
+| ![关机计划已设置，剩余 1 小时 30 分钟](docs/images/schedule.png) | ![任务已暂停，可点击“继续”恢复倒计时](docs/images/dark-paused.png) |
 
-- [Windows x64 便携版](https://github.com/jwwsjlm/ShutDown/releases/latest/download/ShutDown-win-x64-Portable.zip)
-- [Windows x86 便携版](https://github.com/jwwsjlm/ShutDown/releases/latest/download/ShutDown-win-x86-Portable.zip)
+## 使用方法
 
-完整版本说明见 [Latest Release](https://github.com/jwwsjlm/ShutDown/releases/latest)。
+界面跟随 Windows 切换浅色和深色模式。在 **关机计划** 页选择一种关机方式即可。
 
-## 功能
+- **指定时间**　选择日期和时间，点击 **设置定时关机**。
+- **倒计时**　输入小时、分钟和秒数，点击 **开始倒计时**。上方会同步显示预计关机的日期和时间。
 
-- 指定日期/时间关机
-- 小时、分钟、秒倒计时
-- 暂停、继续、取消、立即关机
-- 最小化隐藏到系统托盘，托盘菜单显示倒计时
-- `ExitWindowsEx` 与 `InitiateSystemShutdownEx` 双路径关机
-- 可选 `schtasks.exe` 一次性系统任务兜底
-- 手动检查 GitHub Release 更新
+任务开始后，可以暂停、继续或取消。最小化窗口后，右键单击系统托盘图标即可查看剩余时间或取消任务。点击 **立即关机** 后，程序会弹出确认框。
+
+<details>
+<summary>查看设置页和选项说明</summary>
+
+<img src="docs/images/dark-settings.png" width="528" alt="深色模式下的设置页，包含强制关闭应用、Windows 计划任务和检查更新">
+
+- **强制关闭应用** 可能导致未保存的数据丢失，请先保存工作。
+- **同时创建 Windows 计划任务** 会在设置关机计划时创建一次性系统任务。即使程序意外退出，Windows 仍可按计划关机。
+- **检查更新** 会手动查询新版本。发现更新后，确认即可打开 GitHub 下载页。
+
+</details>
 
 ## 快速构建
 
+项目使用 `C++17` 和 `Win32++`，无需额外的 GUI 框架 DLL 或 OpenSSL DLL。以下命令使用 Visual Studio 2022 和 CMake 3.21 及以上版本构建并测试 x64 程序。
+
 ```powershell
 git clone --recursive https://github.com/jwwsjlm/ShutDown.git
-cd ShutDown
+Set-Location ShutDown
 cmake --preset windows-x64
 cmake --build --preset windows-x64-release
 ctest --preset windows-x64-release
 ```
 
-如果已经普通克隆：
+如果克隆时没有加 `--recursive`，请在配置前初始化子模块。
 
 ```powershell
 git submodule update --init --recursive
 ```
 
-更多构建方式见 [`docs/BUILD.md`](docs/BUILD.md)。
+更多构建方式见 [构建说明](docs/BUILD.md)。发布新版本请参阅 [发布流程](docs/RELEASE.md)。
 
-## 发布
+## 实现与许可
 
-发布流程见 [`docs/RELEASE.md`](docs/RELEASE.md)。
+程序通过 `ExitWindowsEx` 和 `InitiateSystemShutdownEx` 执行关机，可选用 `schtasks.exe` 创建一次性计划任务。
 
-## 第三方依赖
-
-- [`third_party/win32xx`](third_party/win32xx)：Win32++，以 Git submodule 形式引用。
-
-## 许可
-
-主程序代码按仓库现有许可发布；`third_party/win32xx/license.txt` 随发布包提供 Win32++ MIT 许可文本。
+主程序代码按仓库现有许可发布。[Win32++](third_party/win32xx) 以 Git 子模块引入，其 MIT 许可文本随便携包一同提供，文件名为 `Win32xx-MIT.txt`。

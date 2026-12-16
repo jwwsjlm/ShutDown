@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <iterator>
 #include <memory>
 
 #ifdef _MSC_VER
@@ -26,7 +27,8 @@ namespace {
 enum : int {
     IDC_DATE = 1001, IDC_TIME, IDC_HOURS, IDC_MINUTES, IDC_SECONDS, IDC_FORCE, IDC_FALLBACK,
     IDC_AT, IDC_COUNTDOWN, IDC_PAUSE, IDC_CANCEL, IDC_NOW, IDC_CHECK, IDC_GITHUB, IDC_TAB,
-    IDC_STATUS, IDC_REMAINING, ID_TRAY_SHOW = 2001, ID_TRAY_CANCEL, ID_TRAY_CHECK,
+    IDC_STATUS, IDC_REMAINING, IDC_DIVIDER, IDC_FORCE_HINT, IDC_FALLBACK_HINT,
+    ID_TRAY_SHOW = 2001, ID_TRAY_CANCEL, ID_TRAY_CHECK,
     ID_TRAY_NOW, ID_TRAY_EXIT
 };
 constexpr UINT WM_TRAY = WM_APP + 10;
@@ -35,27 +37,63 @@ constexpr wchar_t kProjectUrl[] = L"https://github.com/jwwsjlm/ShutDown";
 constexpr wchar_t kLatestReleaseUrl[] = L"https://github.com/jwwsjlm/ShutDown/releases/latest";
 // Win10 1903 之前头文件里没有这个枚举值，直接写字面量，旧系统上调用只会返回错误码。
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
+constexpr int kClientWidth = 528;
+constexpr int kClientHeight = 300;
+constexpr wchar_t kEmptyDuration[] = L"--:--:--";
+constexpr const wchar_t *kTabs[] = {L"关机计划", L"设置"};
+constexpr int kTabCount = static_cast<int>(std::size(kTabs));
 constexpr COLORREF kDarkBg = RGB(32, 32, 32);
 constexpr COLORREF kDarkEditBg = RGB(43, 43, 43);
 constexpr COLORREF kDarkText = RGB(230, 230, 230);
 constexpr COLORREF kDarkAccent = RGB(76, 194, 255);
 constexpr COLORREF kLightLink = RGB(0, 102, 204);
-
-HWND control(DWORD exStyle, LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y, int w, int h, HWND parent, int id) {
-    return CreateWindowExW(exStyle, cls, title, style, x, y, w, h, parent,
-                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                           GetModuleHandleW(nullptr), nullptr);
-}
+constexpr COLORREF dividerColor(bool dark) { return dark ? RGB(68, 68, 68) : RGB(210, 210, 210); }
 
 void setFont(HWND hwnd, HFONT font) { SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE); }
 
-void makeStaticTransparent(HWND hwnd) {
-    if (!hwnd) return;
-    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    ::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT);
+bool isChecked(HWND hwnd) { return SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED; }
+
+void applyDarkPickerColors(HPAINTBUFFER buffer, const RECT &rect) {
+    RGBQUAD *pixels = nullptr;
+    int stride = 0;
+    if (FAILED(::GetBufferedPaintBits(buffer, &pixels, &stride))) return;
+    ::GdiFlush();
+    const COLORREF highlight = ::GetSysColor(COLOR_HIGHLIGHT);
+    constexpr int text = GetRValue(kDarkText), background = GetRValue(kDarkEditBg);
+    for (int y = 0; y < rect.bottom; ++y) {
+        for (int x = 0; x < rect.right; ++x) {
+            auto &pixel = pixels[y * stride + x];
+            if (RGB(pixel.rgbRed, pixel.rgbGreen, pixel.rgbBlue) == highlight) {
+                pixel = {GetBValue(kDarkAccent), GetGValue(kDarkAccent), GetRValue(kDarkAccent), 0};
+            } else {
+                const int gray = (pixel.rgbRed + 2 * pixel.rgbGreen + pixel.rgbBlue) / 4;
+                const BYTE tone = static_cast<BYTE>(text - gray * (text - background) / 255);
+                pixel = {tone, tone, tone, 0};
+            }
+        }
+    }
 }
 
-bool isChecked(HWND hwnd) { return SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED; }
+// 系统日期控件不采用编辑框的背景色。让它先绘制本地日期格式和当前选区，再映射到深色配色。
+LRESULT CALLBACK darkPickerProc(HWND picker, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND) return TRUE;
+    if (msg != WM_PAINT && msg != WM_PRINTCLIENT)
+        return ::DefSubclassProc(picker, msg, wparam, lparam);
+
+    PAINTSTRUCT paint{};
+    HDC target = msg == WM_PAINT ? ::BeginPaint(picker, &paint) : reinterpret_cast<HDC>(wparam);
+    RECT rect{};
+    ::GetClientRect(picker, &rect);
+    HDC dc = nullptr;
+    HPAINTBUFFER buffer = ::BeginBufferedPaint(target, &rect, BPBF_TOPDOWNDIB, nullptr, &dc);
+    ::DefSubclassProc(picker, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(buffer ? dc : target), PRF_CLIENT);
+    if (buffer) {
+        applyDarkPickerColors(buffer, rect);
+        ::EndBufferedPaint(buffer, TRUE);
+    }
+    if (msg == WM_PAINT) ::EndPaint(picker, &paint);
+    return 0;
+}
 
 HICON loadAppIcon(int size) {
     return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
@@ -173,7 +211,7 @@ void MainWindow::PreCreate(CREATESTRUCT &cs) {
     // when it is present in CREATESTRUCT. Without it the first launch stayed
     // hidden in the tray.
     cs.style = WS_VISIBLE | WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    cs.x = CW_USEDEFAULT; cs.y = CW_USEDEFAULT; cs.cx = 530; cs.cy = 345;
+    cs.x = CW_USEDEFAULT; cs.y = CW_USEDEFAULT; cs.cx = kClientWidth; cs.cy = kClientHeight;
     cs.lpszName = m_windowTitle.c_str();
 }
 
@@ -187,11 +225,10 @@ HWND MainWindow::CreateMain() {
 }
 
 int MainWindow::OnCreate(CREATESTRUCT &) {
+    ::BufferedPaintInit();
     SendMessageW(GetHwnd(), WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(loadAppIcon(32)));
     SendMessageW(GetHwnd(), WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(loadAppIcon(16)));
-    const HDC dc = ::GetDC(GetHwnd());
-    m_dpi = dc ? ::GetDeviceCaps(dc, LOGPIXELSX) : USER_DEFAULT_SCREEN_DPI;
-    if (dc) ::ReleaseDC(GetHwnd(), dc);
+    m_dpi = Win32xx::GetWindowDpi(GetHwnd());
     if (m_dpi <= 0) m_dpi = USER_DEFAULT_SCREEN_DPI;
     createControls(); applyTheme(); resizeToContent();
     createTray(); restorePersistedTask();
@@ -202,7 +239,7 @@ int MainWindow::OnCreate(CREATESTRUCT &) {
 int MainWindow::scale(int value) const { return ::MulDiv(value, m_dpi, 96); }
 
 void MainWindow::resizeToContent() {
-    RECT rect{0, 0, scale(526), scale(314)};
+    RECT rect{0, 0, scale(kClientWidth), scale(kClientHeight)};
     ::AdjustWindowRect(&rect, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     ::SetWindowPos(GetHwnd(), nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top, SWP_NOMOVE | SWP_NOZORDER);
 }
@@ -229,6 +266,14 @@ void MainWindow::applyTheme() {
     if (m_tab) ::SetWindowTheme(m_tab, theme, nullptr);
     for (HWND child : m_mainControls) if (child) ::SetWindowTheme(child, theme, nullptr);
     for (HWND child : m_settingsControls) if (child) ::SetWindowTheme(child, theme, nullptr);
+    for (HWND picker : {m_dateEdit, m_timeEdit}) {
+        if (m_dark) ::SetWindowSubclass(picker, darkPickerProc, 0, 0);
+        else ::RemoveWindowSubclass(picker, darkPickerProc, 0);
+    }
+    DATETIMEPICKERINFO info{};
+    info.cbSize = sizeof(info);
+    DateTime_GetDateTimePickerInfo(m_timeEdit, &info);
+    if (info.hwndUD) ::SetWindowTheme(info.hwndUD, theme, nullptr);
     // Win10 1903 以下该属性不受支持，调用失败即可，保持浅色标题栏。
     const BOOL dark = m_dark ? TRUE : FALSE;
     ::DwmSetWindowAttribute(GetHwnd(), kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
@@ -288,73 +333,118 @@ void MainWindow::createControls() {
     if (m_font) { ::DeleteObject(m_font); m_font = nullptr; }
     if (m_fontLarge) { ::DeleteObject(m_fontLarge); m_fontLarge = nullptr; }
     if (m_linkFont) { ::DeleteObject(m_linkFont); m_linkFont = nullptr; }
-    const int fontHeight = scale(14), largeFontHeight = scale(20);
+    const int fontHeight = scale(14), largeFontHeight = scale(30);
     m_font = CreateFontW(-fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    m_fontLarge = CreateFontW(-largeFontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    m_fontLarge = CreateFontW(-largeFontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     LOGFONTW linkLogFont{};
     if (m_font && ::GetObjectW(m_font, sizeof(linkLogFont), &linkLogFont) == sizeof(linkLogFont)) {
         linkLogFont.lfUnderline = TRUE;
         m_linkFont = ::CreateFontIndirectW(&linkLogFont);
     }
 
-    m_tab = control(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, scale(8), scale(8), scale(510), scale(298), GetHwnd(), IDC_TAB);
+    auto control = [this](LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y, int w, int h, int id = 0, DWORD exStyle = 0) {
+        return ::CreateWindowExW(exStyle, cls, title, WS_CHILD | style, scale(x), scale(y), scale(w), scale(h),
+                                 GetHwnd(), reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    };
+    constexpr int left = 24, right = kClientWidth - left;
+    constexpr int input = left + 80, buttonWidth = 120, action = right - buttonWidth;
+    constexpr int minutes = input + 92, seconds = minutes + 92;
+    constexpr int atRow = 64, countRow = 116, statusRow = 186, footer = 244;
+    constexpr DWORD label = WS_VISIBLE | SS_CENTERIMAGE;
+    constexpr DWORD field = WS_VISIBLE | WS_TABSTOP;
+    constexpr DWORD button = field | BS_PUSHBUTTON;
+    constexpr DWORD number = field | ES_NUMBER | ES_CENTER;
+
+    m_tab = control(WC_TABCONTROLW, L"", field | TCS_FIXEDWIDTH, left, 10, right - left, 36, IDC_TAB);
+    setFont(m_tab, m_font);
+    TabCtrl_SetItemSize(m_tab, scale((right - left) / kTabCount - 2), scale(36));
     TCITEMW item{};
     item.mask = TCIF_TEXT;
-    item.pszText = const_cast<LPWSTR>(L"主界面");
-    TabCtrl_InsertItem(m_tab, 0, &item);
-    item.pszText = const_cast<LPWSTR>(L"设置");
-    TabCtrl_InsertItem(m_tab, 1, &item);
+    for (int i = 0; i < kTabCount; ++i) {
+        item.pszText = const_cast<LPWSTR>(kTabs[i]);
+        TabCtrl_InsertItem(m_tab, i, &item);
+    }
+    ::SetWindowSubclass(m_tab, tabProc, 0, reinterpret_cast<DWORD_PTR>(this));
 
-    auto *groupAt = control(0, L"BUTTON", L"指定日期和时间", BS_GROUPBOX | WS_CHILD | WS_VISIBLE, scale(20), scale(40), scale(494), scale(70), GetHwnd(), 0);
-    auto *labelAt = control(0, L"STATIC", L"关机时间:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(34), scale(65), scale(74), scale(26), GetHwnd(), 0);
-    m_dateEdit = control(0, DATETIMEPICK_CLASSW, L"", WS_CHILD | WS_VISIBLE | DTS_SHORTDATECENTURYFORMAT, scale(108), scale(63), scale(142), scale(28), GetHwnd(), IDC_DATE);
-    m_timeEdit = control(0, DATETIMEPICK_CLASSW, L"", WS_CHILD | WS_VISIBLE | DTS_TIMEFORMAT | DTS_UPDOWN, scale(260), scale(63), scale(92), scale(28), GetHwnd(), IDC_TIME);
+    auto *labelAt = control(L"STATIC", L"指定时间", label, left, atRow, 72, 34);
+    m_dateEdit = control(DATETIMEPICK_CLASSW, L"", field | DTS_SHORTDATECENTURYFORMAT, input, atRow + 3, 144, 28, IDC_DATE);
+    m_timeEdit = control(DATETIMEPICK_CLASSW, L"", field | DTS_TIMEFORMAT | DTS_UPDOWN, input + 156, atRow + 3, 104, 28, IDC_TIME);
     DateTime_SetFormat(m_timeEdit, L"HH:mm:ss");
     setPickerDateTime(m_dateEdit, m_timeEdit, std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()) + 3600);
-    auto *atButton = control(0, L"BUTTON", L"设置定时关机", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, scale(386), scale(62), scale(116), scale(30), GetHwnd(), IDC_AT);
-    auto *groupCount = control(0, L"BUTTON", L"倒计时关机", BS_GROUPBOX | WS_CHILD | WS_VISIBLE, scale(20), scale(120), scale(494), scale(70), GetHwnd(), 0);
-    auto *countLabel = control(0, L"STATIC", L"时长:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(34), scale(145), scale(52), scale(26), GetHwnd(), 0);
-    m_hours = control(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER, scale(88), scale(143), scale(50), scale(28), GetHwnd(), IDC_HOURS);
-    m_minutes = control(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER, scale(160), scale(143), scale(50), scale(28), GetHwnd(), IDC_MINUTES);
-    m_seconds = control(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER, scale(232), scale(143), scale(50), scale(28), GetHwnd(), IDC_SECONDS);
-    auto *hoursLabel = control(0, L"STATIC", L"时", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(142), scale(145), scale(18), scale(26), GetHwnd(), 0);
-    auto *minutesLabel = control(0, L"STATIC", L"分", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(214), scale(145), scale(18), scale(26), GetHwnd(), 0);
-    auto *secondsLabel = control(0, L"STATIC", L"秒", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(286), scale(145), scale(18), scale(26), GetHwnd(), 0);
-    auto *countButton = control(0, L"BUTTON", L"开始倒计时", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, scale(386), scale(142), scale(116), scale(30), GetHwnd(), IDC_COUNTDOWN);
-    auto *groupStatus = control(0, L"BUTTON", L"当前任务", BS_GROUPBOX | WS_CHILD | WS_VISIBLE, scale(20), scale(200), scale(494), scale(54), GetHwnd(), 0);
-    auto *statusLabel = control(0, L"STATIC", L"状态:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(34), scale(220), scale(52), scale(26), GetHwnd(), 0);
-    m_status = control(0, L"STATIC", L"空闲", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(88), scale(220), scale(145), scale(26), GetHwnd(), IDC_STATUS);
-    auto *remainingLabel = control(0, L"STATIC", L"剩余:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(270), scale(220), scale(52), scale(26), GetHwnd(), 0);
-    m_remaining = control(0, L"STATIC", L"--", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, scale(324), scale(219), scale(170), scale(28), GetHwnd(), IDC_REMAINING);
-    m_pause = control(0, L"BUTTON", L"暂停", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | WS_DISABLED, scale(48), scale(266), scale(100), scale(30), GetHwnd(), IDC_PAUSE);
-    auto *cancelButton = control(0, L"BUTTON", L"取消任务", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, scale(164), scale(266), scale(100), scale(30), GetHwnd(), IDC_CANCEL);
-    auto *nowButton = control(0, L"BUTTON", L"立即关机", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, scale(280), scale(266), scale(100), scale(30), GetHwnd(), IDC_NOW);
+    auto *atButton = control(L"BUTTON", L"设置定时关机", button, action, atRow, buttonWidth, 34, IDC_AT);
 
-    m_settingsGroup = control(0, L"BUTTON", L"设置选项", BS_GROUPBOX | WS_CHILD, scale(20), scale(40), scale(494), scale(214), GetHwnd(), 0);
-    m_force = control(0, L"BUTTON", L"强制关闭应用（可能丢失未保存数据）", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, scale(44), scale(72), scale(430), scale(24), GetHwnd(), IDC_FORCE);
-    m_fallback = control(0, L"BUTTON", L"启用 Task Scheduler 系统兜底", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, scale(44), scale(104), scale(400), scale(24), GetHwnd(), IDC_FALLBACK);
-    m_checkUpdate = control(0, L"BUTTON", L"检查更新", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, scale(44), scale(148), scale(118), scale(30), GetHwnd(), IDC_CHECK);
-    auto *projectLabel = control(0, L"STATIC", L"项目主页:", WS_CHILD | SS_CENTERIMAGE, scale(44), scale(194), scale(74), scale(24), GetHwnd(), 0);
-    m_githubLink = control(0, L"STATIC", L"GitHub 项目主页", WS_CHILD | WS_TABSTOP | SS_NOTIFY | SS_CENTERIMAGE,
-                           scale(118), scale(194), scale(240), scale(24), GetHwnd(), IDC_GITHUB);
-    m_mainControls = {groupAt, labelAt, m_dateEdit, m_timeEdit, atButton, groupCount, countLabel, m_hours, m_minutes, m_seconds,
-                      hoursLabel, minutesLabel, secondsLabel, countButton, groupStatus, statusLabel, m_status, remainingLabel,
-                      m_remaining, m_pause, cancelButton, nowButton};
-    m_settingsControls = {m_settingsGroup, m_force, m_fallback, m_checkUpdate, projectLabel, m_githubLink};
+    auto *countLabel = control(L"STATIC", L"倒计时长", label, left, countRow, 72, 34);
+    m_hours = control(L"EDIT", L"0", number, input, countRow + 4, 52, 26, IDC_HOURS, WS_EX_CLIENTEDGE);
+    m_minutes = control(L"EDIT", L"0", number, minutes, countRow + 4, 52, 26, IDC_MINUTES, WS_EX_CLIENTEDGE);
+    m_seconds = control(L"EDIT", L"0", number, seconds, countRow + 4, 52, 26, IDC_SECONDS, WS_EX_CLIENTEDGE);
+    auto *hoursLabel = control(L"STATIC", L"时", label, input + 60, countRow, 20, 34);
+    auto *minutesLabel = control(L"STATIC", L"分", label, minutes + 60, countRow, 20, 34);
+    auto *secondsLabel = control(L"STATIC", L"秒", label, seconds + 60, countRow, 20, 34);
+    auto *countButton = control(L"BUTTON", L"开始倒计时", button, action, countRow, buttonWidth, 34, IDC_COUNTDOWN);
+
+    auto *divider = control(L"STATIC", L"", WS_VISIBLE, left, 172, right - left, 1, IDC_DIVIDER);
+    auto *remainingLabel = control(L"STATIC", L"剩余时间", label, left, statusRow, 72, 44);
+    m_remaining = control(L"STATIC", kEmptyDuration, label, input, statusRow, 260, 44, IDC_REMAINING);
+    auto *statusLabel = control(L"STATIC", L"任务状态", label, action, statusRow, 60, 44);
+    m_status = control(L"STATIC", L"空闲", label | SS_RIGHT, action + 60, statusRow, 60, 44, IDC_STATUS);
+    m_pause = control(L"BUTTON", L"暂停", button | WS_DISABLED, left, footer, buttonWidth, 34, IDC_PAUSE);
+    auto *cancelButton = control(L"BUTTON", L"取消任务", button, left + buttonWidth + 12, footer, buttonWidth, 34, IDC_CANCEL);
+    auto *nowButton = control(L"BUTTON", L"立即关机", button, action, footer, buttonWidth, 34, IDC_NOW);
+
+    constexpr DWORD option = WS_TABSTOP | BS_AUTOCHECKBOX;
+    m_force = control(L"BUTTON", L"强制关闭应用", option, left, 64, 240, 26, IDC_FORCE);
+    auto *forceHint = control(L"STATIC", L"应用中未保存的数据可能会丢失。", SS_CENTERIMAGE, left + 20, 92, 450, 24, IDC_FORCE_HINT);
+    m_fallback = control(L"BUTTON", L"同时创建 Windows 计划任务", option, left, 136, 300, 26, IDC_FALLBACK);
+    auto *fallbackHint = control(L"STATIC", L"如果程序意外退出，Windows 仍可按计划关机。", SS_CENTERIMAGE, left + 20, 164, 450, 24, IDC_FALLBACK_HINT);
+    auto *settingsDivider = control(L"STATIC", L"", 0, left, 220, right - left, 1, IDC_DIVIDER);
+    auto *version = control(L"STATIC", m_windowTitle.c_str(), SS_CENTERIMAGE, left, footer, 160, 34);
+    m_githubLink = control(L"STATIC", L"GitHub 项目主页", WS_TABSTOP | SS_NOTIFY | SS_CENTERIMAGE | SS_CENTER,
+                           (kClientWidth - buttonWidth) / 2, footer, buttonWidth, 34, IDC_GITHUB);
+    m_checkUpdate = control(L"BUTTON", L"检查更新", WS_TABSTOP | BS_PUSHBUTTON, action, footer, buttonWidth, 34, IDC_CHECK);
+
+    m_mainControls = {labelAt, m_dateEdit, m_timeEdit, atButton, countLabel, m_hours, m_minutes, m_seconds,
+                      hoursLabel, minutesLabel, secondsLabel, countButton, divider, remainingLabel, m_remaining,
+                      statusLabel, m_status, m_pause, cancelButton, nowButton};
+    m_settingsControls = {m_force, forceHint, m_fallback, fallbackHint, settingsDivider, version, m_githubLink, m_checkUpdate};
     for (HWND child : m_mainControls) setFont(child, m_font);
     for (HWND child : m_settingsControls) setFont(child, m_font);
-    for (HWND child : m_mainControls) {
-        wchar_t className[16]{};
-        if (child && ::GetClassNameW(child, className, 16) && ::lstrcmpiW(className, L"Static") == 0)
-            makeStaticTransparent(child);
-    }
-    makeStaticTransparent(projectLabel);
-    makeStaticTransparent(m_githubLink);
     setFont(m_githubLink, m_linkFont ? m_linkFont : m_font);
     setFont(m_remaining, m_fontLarge);
-    setFont(m_tab, m_font);
     refreshUpdateButton();
-    setSettingsVisible(false);
+}
+
+// 只绘制页签标题，键盘导航、切页和辅助功能仍由系统 Tab 控件处理。
+LRESULT CALLBACK MainWindow::tabProc(HWND tab, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR data) {
+    const auto *window = reinterpret_cast<const MainWindow *>(data);
+    if (msg == WM_ERASEBKGND) return TRUE;
+    if (!window->m_bgBrush || (msg != WM_PAINT && msg != WM_PRINTCLIENT && msg != WM_PRINT))
+        return ::DefSubclassProc(tab, msg, wparam, lparam);
+
+    PAINTSTRUCT paint{};
+    HDC dc = msg == WM_PAINT ? ::BeginPaint(tab, &paint) : reinterpret_cast<HDC>(wparam);
+    const int saved = ::SaveDC(dc);
+    RECT client{};
+    ::GetClientRect(tab, &client);
+    ::FillRect(dc, &client, window->m_bgBrush);
+    ::SelectObject(dc, window->m_font);
+    ::SetBkMode(dc, TRANSPARENT);
+    const COLORREF accent = window->m_dark ? kDarkAccent : kLightLink;
+    const COLORREF textColor = window->m_dark ? kDarkText : ::GetSysColor(COLOR_WINDOWTEXT);
+    const int selected = TabCtrl_GetCurSel(tab);
+    for (int i = 0; i < kTabCount; ++i) {
+        const bool active = i == selected;
+        RECT rect{client.right * i / kTabCount, 0, client.right * (i + 1) / kTabCount, client.bottom};
+        ::SetTextColor(dc, active ? accent : textColor);
+        ::DrawTextW(dc, kTabs[i], -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (active && ::GetFocus() == tab && !(::SendMessageW(tab, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
+            ::DrawFocusRect(dc, &rect);
+        rect.top = rect.bottom - window->scale(active ? 2 : 1);
+        ::SetDCBrushColor(dc, active ? accent : dividerColor(window->m_dark));
+        ::FillRect(dc, &rect, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
+    }
+    ::RestoreDC(dc, saved);
+    if (msg == WM_PAINT) ::EndPaint(tab, &paint);
+    return 0;
 }
 
 void MainWindow::setSettingsVisible(bool visible) {
@@ -483,7 +573,7 @@ std::wstring MainWindow::formatDuration(std::int64_t seconds) {
 }
 
 void MainWindow::updateRemaining(std::int64_t seconds) {
-    const std::wstring value = seconds > 0 ? formatDuration(seconds) : L"--";
+    const std::wstring value = seconds > 0 ? formatDuration(seconds) : kEmptyDuration;
     if (value != m_lastRemainingText) {
         setText(m_remaining, value);
         m_lastRemainingText = value;
@@ -703,6 +793,7 @@ void MainWindow::OnClose() {
 }
 
 void MainWindow::OnDestroy() {
+    ::BufferedPaintUnInit();
     m_updateCheckInProgress = false;
     stopSchedulerWorker();
     m_updateManager.stopAndJoin();
@@ -759,18 +850,23 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
         ::FillRect(reinterpret_cast<HDC>(wparam), &rect, m_bgBrush);
         return 1;
     }
-    if (msg == WM_CTLCOLORSTATIC) {
+    if ((msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) && m_bgBrush) {
         const HDC dc = reinterpret_cast<HDC>(wparam);
         const HWND target = reinterpret_cast<HWND>(lparam);
         ::SetBkMode(dc, TRANSPARENT);
-        if (target == m_githubLink) {
-            ::SetTextColor(dc, m_dark ? kDarkAccent : kLightLink);
-        } else if (m_dark) {
-            ::SetTextColor(dc, target == m_remaining ? kDarkAccent : kDarkText);
-        } else {
-            ::SetTextColor(dc, ::GetSysColor(COLOR_WINDOWTEXT));
+        const int id = ::GetDlgCtrlID(target);
+        if (id == IDC_DIVIDER) {
+            ::SetDCBrushColor(dc, dividerColor(m_dark));
+            return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
         }
-        return reinterpret_cast<LRESULT>(::GetStockObject(NULL_BRUSH));
+        if (id == IDC_FORCE_HINT || id == IDC_FALLBACK_HINT) {
+            ::SetTextColor(dc, m_dark ? RGB(184, 184, 184) : RGB(90, 90, 90));
+        } else if (target == m_githubLink || target == m_remaining) {
+            ::SetTextColor(dc, m_dark ? kDarkAccent : kLightLink);
+        } else {
+            ::SetTextColor(dc, m_dark ? kDarkText : ::GetSysColor(COLOR_WINDOWTEXT));
+        }
+        return reinterpret_cast<LRESULT>(m_bgBrush);
     }
     if (m_dark && m_editBrush && msg == WM_CTLCOLOREDIT) {
         const HDC dc = reinterpret_cast<HDC>(wparam);

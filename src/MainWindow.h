@@ -46,6 +46,7 @@ private:
     };
 
     void createControls();
+    static LRESULT CALLBACK tabProc(HWND tab, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR data);
     void recreateControlsForDpi(int dpi);
     void resizeToContent();
     void applyTheme();
@@ -110,7 +111,6 @@ private:
     HWND m_checkUpdate = nullptr;
     HWND m_githubLink = nullptr;
     HWND m_tab = nullptr;
-    HWND m_settingsGroup = nullptr;
     std::vector<HWND> m_mainControls;
     std::vector<HWND> m_settingsControls;
     mutable std::mutex m_schedulerMutex;
